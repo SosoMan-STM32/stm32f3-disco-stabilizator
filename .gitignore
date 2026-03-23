@@ -30,7 +30,7 @@
 # Названия могут отличаться, если вы их меняли в настройках проекта
 Listings/
 Objects/
-MDK-ARM/
+#MDK-ARM/
 Debug/
 Release/
 build/
