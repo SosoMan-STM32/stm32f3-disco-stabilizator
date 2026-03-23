@@ -21,7 +21,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,7 +58,39 @@ UART_HandleTypeDef huart2;
 PCD_HandleTypeDef hpcd_USB_FS;
 
 /* USER CODE BEGIN PV */
+volatile uint8_t sensors_ready_flag = 0;  // Флаг готовности данных от TIM3
+volatile uint8_t led_state = 0;           // Состояние светодиода (0 - выкл, 1 - вкл)
 
+// Структуры для хранения данных датчиков
+typedef struct {
+    int16_t x;
+    int16_t y;
+    int16_t z;
+} accel_data_t;
+
+typedef struct {
+    int16_t x;
+    int16_t y;
+    int16_t z;
+} gyro_data_t;
+
+typedef struct {
+    int16_t x;
+    int16_t y;
+    int16_t z;
+} mag_data_t;
+
+typedef struct {
+    int16_t temp;  // температура от гироскопа
+} temp_data_t;
+
+accel_data_t accel;
+gyro_data_t gyro;
+mag_data_t mag;
+temp_data_t temp;
+
+// Буфер для отправки по UART
+char uart_buffer[128];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -78,6 +112,138 @@ static void MX_USB_PCD_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+// Прототипы функций
+void LSM303_Accel_Init(void);
+void LSM303_Accel_Read(accel_data_t* accel);
+void LSM303_Mag_Init(void);
+void LSM303_Mag_Read(mag_data_t* mag);
+void L3GD20_Gyro_Init(void);
+void L3GD20_Gyro_Read(gyro_data_t* gyro, temp_data_t* temp);
+void Send_Sensors_Data(void);
+void Toggle_LED(void);  // Добавляем функцию для переключения светодиода
+
+
+// Адреса устройств (I2C)
+#define LSM303DLHC_ACCEL_ADDR    0x32  // 0x19 << 1
+#define LSM303DLHC_MAG_ADDR      0x3C  // 0x1E << 1
+#define L3GD20_GYRO_ADDR         0xD4  // 0x6B << 1
+
+// Регистры акселерометра
+#define LSM303_CTRL_REG1_A       0x20
+#define LSM303_CTRL_REG4_A       0x23
+#define LSM303_OUT_X_L_A         0x28
+
+// Регистры магнитометра
+#define LSM303_CRA_REG_M         0x00
+#define LSM303_CRB_REG_M         0x01
+#define LSM303_MR_REG_M          0x02
+#define LSM303_OUT_X_H_M         0x03
+
+// Регистры гироскопа
+#define L3GD20_CTRL_REG1         0x20
+#define L3GD20_CTRL_REG4         0x23
+#define L3GD20_OUT_X_L           0x28
+
+// Инициализация акселерометра
+void LSM303_Accel_Init(void) {
+    uint8_t data;
+    
+    // Включение акселерометра, 100 Гц, оси XYZ включены
+    data = 0x67;  // 0b01100111: 100Hz, enabled all axes
+    HAL_I2C_Mem_Write(&hi2c1, LSM303DLHC_ACCEL_ADDR, LSM303_CTRL_REG1_A, 
+                      I2C_MEMADD_SIZE_8BIT, &data, 1, HAL_MAX_DELAY);
+    
+    // Настройка диапазона: ±2g (00), ±4g (01), ±8g (10), ±16g (11)
+    data = 0x00;  // ±2g
+    HAL_I2C_Mem_Write(&hi2c1, LSM303DLHC_ACCEL_ADDR, LSM303_CTRL_REG4_A, 
+                      I2C_MEMADD_SIZE_8BIT, &data, 1, HAL_MAX_DELAY);
+}
+
+// Чтение акселерометра
+void LSM303_Accel_Read(accel_data_t* accel) {
+    uint8_t buffer[6];
+    
+    HAL_I2C_Mem_Read(&hi2c1, LSM303DLHC_ACCEL_ADDR, LSM303_OUT_X_L_A, 
+                     I2C_MEMADD_SIZE_8BIT, buffer, 6, HAL_MAX_DELAY);
+    
+    accel->x = (int16_t)((buffer[1] << 8) | buffer[0]);
+    accel->y = (int16_t)((buffer[3] << 8) | buffer[2]);
+    accel->z = (int16_t)((buffer[5] << 8) | buffer[4]);
+}
+
+// Инициализация магнитометра
+void LSM303_Mag_Init(void) {
+    uint8_t data;
+    
+    // Включение магнитометра, 75 Гц
+    data = 0x1C;  // 75 Hz
+    HAL_I2C_Mem_Write(&hi2c1, LSM303DLHC_MAG_ADDR, LSM303_CRA_REG_M, 
+                      I2C_MEMADD_SIZE_8BIT, &data, 1, HAL_MAX_DELAY);
+    
+    // Диапазон: ±1.3 гаусс (01), ±1.9 (10), ±2.5 (11), ±4.0 (00), ±4.7 (01), ±5.6 (10), ±8.1 (11)
+    data = 0x20;  // ±1.3 гаусс
+    HAL_I2C_Mem_Write(&hi2c1, LSM303DLHC_MAG_ADDR, LSM303_CRB_REG_M, 
+                      I2C_MEMADD_SIZE_8BIT, &data, 1, HAL_MAX_DELAY);
+    
+    // Непрерывный режим
+    data = 0x00;
+    HAL_I2C_Mem_Write(&hi2c1, LSM303DLHC_MAG_ADDR, LSM303_MR_REG_M, 
+                      I2C_MEMADD_SIZE_8BIT, &data, 1, HAL_MAX_DELAY);
+}
+
+// Чтение магнитометра
+void LSM303_Mag_Read(mag_data_t* mag) {
+    uint8_t buffer[6];
+    
+    HAL_I2C_Mem_Read(&hi2c1, LSM303DLHC_MAG_ADDR, LSM303_OUT_X_H_M, 
+                     I2C_MEMADD_SIZE_8BIT, buffer, 6, HAL_MAX_DELAY);
+    
+    mag->x = (int16_t)((buffer[0] << 8) | buffer[1]);
+    mag->y = (int16_t)((buffer[2] << 8) | buffer[3]);
+    mag->z = (int16_t)((buffer[4] << 8) | buffer[5]);
+}
+
+// Инициализация гироскопа
+void L3GD20_Gyro_Init(void) {
+    uint8_t data;
+    
+    // Включение гироскопа, 100 Гц, все оси включены
+    data = 0x6F;  // 0b01101111: 100Hz, enabled all axes
+    HAL_I2C_Mem_Write(&hi2c1, L3GD20_GYRO_ADDR, L3GD20_CTRL_REG1, 
+                      I2C_MEMADD_SIZE_8BIT, &data, 1, HAL_MAX_DELAY);
+    
+    // Настройка диапазона: 250 dps (00), 500 dps (01), 2000 dps (10)
+    data = 0x00;  // 250 dps
+    HAL_I2C_Mem_Write(&hi2c1, L3GD20_GYRO_ADDR, L3GD20_CTRL_REG4, 
+                      I2C_MEMADD_SIZE_8BIT, &data, 1, HAL_MAX_DELAY);
+}
+
+// Чтение гироскопа и температуры
+void L3GD20_Gyro_Read(gyro_data_t* gyro, temp_data_t* temp) {
+    uint8_t buffer[8];  // [TEMP, X_L, X_H, Y_L, Y_H, Z_L, Z_H]
+    
+    // Читаем температуру и данные гироскопа (регистры 0x26-0x2D)
+    HAL_I2C_Mem_Read(&hi2c1, L3GD20_GYRO_ADDR, 0x26, 
+                     I2C_MEMADD_SIZE_8BIT, buffer, 8, HAL_MAX_DELAY);
+    
+    temp->temp = (int16_t)((buffer[1] << 8) | buffer[0]);
+    
+    gyro->x = (int16_t)((buffer[3] << 8) | buffer[2]);
+    gyro->y = (int16_t)((buffer[5] << 8) | buffer[4]);
+    gyro->z = (int16_t)((buffer[7] << 8) | buffer[6]);
+}
+
+// Отправка данных по UART
+void Send_Sensors_Data(void) {
+    int len = sprintf(uart_buffer, 
+        "A:%+6d,%+6d,%+6d|M:%+6d,%+6d,%+6d|G:%+6d,%+6d,%+6d|T:%+4d\r\n",
+        accel.x, accel.y, accel.z,
+        mag.x, mag.y, mag.z,
+        gyro.x, gyro.y, gyro.z,
+        temp.temp);
+    
+    HAL_UART_Transmit(&huart1, (uint8_t*)uart_buffer, len, HAL_MAX_DELAY);
+}
 /* USER CODE END 0 */
 
 /**
@@ -118,9 +284,31 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
   MX_USB_PCD_Init();
-  /* USER CODE BEGIN 2 */
-
-  /* USER CODE END 2 */
+	
+	/* USER CODE BEGIN 2 */
+	// Инициализация структур датчиков нулями
+	memset(&accel, 0, sizeof(accel_data_t));
+	memset(&gyro, 0, sizeof(gyro_data_t));
+	memset(&mag, 0, sizeof(mag_data_t));
+	memset(&temp, 0, sizeof(temp_data_t));
+	
+	// Инициализация датчиков
+	LSM303_Accel_Init();
+	HAL_Delay(10);  // Небольшая задержка для стабилизации
+	
+	LSM303_Mag_Init();
+	HAL_Delay(10);
+	
+	L3GD20_Gyro_Init();
+	HAL_Delay(10);
+	
+	// Запуск таймера TIM3
+	HAL_TIM_Base_Start_IT(&htim3);
+	
+	// Вывод приветствия
+	char welcome[] = "STM32F3 Stabilizator - Sensor Test\r\n";
+	HAL_UART_Transmit(&huart1, (uint8_t*)welcome, sizeof(welcome)-1, HAL_MAX_DELAY);
+	/* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
@@ -129,8 +317,20 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-  }
+        if (sensors_ready_flag) {
+            sensors_ready_flag = 0;
+            
+            // Читаем все датчики
+            LSM303_Accel_Read(&accel);
+            LSM303_Mag_Read(&mag);
+            L3GD20_Gyro_Read(&gyro, &temp);
+            
+            // Отправляем данные
+            Send_Sensors_Data();
+				}					
+
   /* USER CODE END 3 */
+	}
 }
 
 /**
@@ -348,9 +548,14 @@ static void MX_SPI1_Init(void)
 static void MX_TIM3_Init(void)
 {
 
-  /* USER CODE BEGIN TIM3_Init 0 */
-
-  /* USER CODE END TIM3_Init 0 */
+/* USER CODE BEGIN TIM3_Init 0 */
+// Эта функция автоматически генерируется CubeMX
+// Убедитесь, что в CubeMX TIM3 настроен:
+// - Clock Source: Internal Clock
+// - Prescaler: 7200-1 (для частоты 10 кГц при такте 72 МГц)
+// - Counter Period: 100-1 (для периода 10 мс -> 100 Гц)
+// - NVIC Settings: TIM3 global interrupt включено
+/* USER CODE END TIM3_Init 0 */
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
@@ -687,7 +892,23 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+    if (htim->Instance == TIM3) {
+        sensors_ready_flag = 1;  // Устанавливаем флаг для основного цикла
+			
+        // Переключаем состояние светодиода в каждом прерывании
+        led_state = !led_state;
+        
+        if (led_state) {
+            HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_SET);   // Включаем светодиод
+            // Если хотите использовать другой светодиод, раскомментируйте нужную строку:
+            // HAL_GPIO_WritePin(LD4_GPIO_Port, LD4_Pin, GPIO_PIN_SET);
+        } else {
+            HAL_GPIO_WritePin(LD3_GPIO_Port, LD3_Pin, GPIO_PIN_RESET); // Выключаем светодиод
+            // HAL_GPIO_WritePin(LD4_GPIO_Port, LD4_Pin, GPIO_PIN_RESET);
+				}
+    }
+}
 /* USER CODE END 4 */
 
 /**
